@@ -20,7 +20,7 @@ License: MIT
 Repository: https://github.com/Sheraz-k/linkguard
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __author__ = "Sheraz Khan"
 
 import os
@@ -32,6 +32,7 @@ import socket
 import hashlib
 import smtplib
 import argparse
+import ipaddress
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -45,6 +46,177 @@ from email.mime.multipart import MIMEMultipart
 from html.parser import HTMLParser
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import defaultdict
+
+
+# ============================================
+# SECURITY & VALIDATION
+# ============================================
+
+class ValidationError(Exception):
+    """Raised when input validation fails"""
+    pass
+
+
+class SecurityError(Exception):
+    """Raised when security check fails"""
+    pass
+
+
+# Blocked IP ranges (SSRF protection)
+BLOCKED_IP_RANGES = [
+    ipaddress.ip_network('127.0.0.0/8'),      # Loopback
+    ipaddress.ip_network('10.0.0.0/8'),       # Private
+    ipaddress.ip_network('172.16.0.0/12'),    # Private
+    ipaddress.ip_network('192.168.0.0/16'),   # Private
+    ipaddress.ip_network('169.254.0.0/16'),   # Link-local
+    ipaddress.ip_network('0.0.0.0/8'),        # Current network
+    ipaddress.ip_network('224.0.0.0/4'),      # Multicast
+    ipaddress.ip_network('240.0.0.0/4'),      # Reserved
+    ipaddress.ip_network('::1/128'),          # IPv6 loopback
+    ipaddress.ip_network('fc00::/7'),         # IPv6 private
+    ipaddress.ip_network('fe80::/10'),        # IPv6 link-local
+]
+
+# Dangerous patterns in URLs
+DANGEROUS_URL_PATTERNS = [
+    r'[<>"\']',           # HTML/injection chars
+    r'[\x00-\x1f]',       # Control characters
+    r'javascript:',       # JS protocol
+    r'data:',             # Data protocol
+    r'file:',             # File protocol
+    r'vbscript:',         # VBScript protocol
+]
+
+
+def validate_url(url: str) -> str:
+    """
+    Validate and sanitize URL.
+
+    Args:
+        url: URL to validate
+
+    Returns:
+        Validated URL
+
+    Raises:
+        ValidationError: If URL is invalid
+        SecurityError: If URL is potentially dangerous
+    """
+    if not url or not isinstance(url, str):
+        raise ValidationError("URL is required and must be a string")
+
+    url = url.strip()
+
+    if len(url) > 2048:
+        raise ValidationError("URL exceeds maximum length (2048 chars)")
+
+    # Check for dangerous patterns
+    for pattern in DANGEROUS_URL_PATTERNS:
+        if re.search(pattern, url, re.I):
+            raise SecurityError(f"URL contains potentially dangerous pattern")
+
+    # Add scheme if missing
+    if not url.startswith(('http://', 'https://')):
+        url = 'https://' + url
+
+    # Parse URL
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception as e:
+        raise ValidationError(f"Invalid URL format: {e}")
+
+    if not parsed.netloc:
+        raise ValidationError("URL must have a valid domain")
+
+    # Block localhost and variations
+    hostname = parsed.netloc.split(':')[0].lower()
+    if hostname in ('localhost', '127.0.0.1', '::1', '0.0.0.0'):
+        raise SecurityError("Cannot scan localhost")
+
+    return url
+
+
+def is_safe_ip(hostname: str) -> bool:
+    """
+    Check if hostname resolves to a safe (non-private) IP.
+
+    Args:
+        hostname: Hostname to check
+
+    Returns:
+        True if IP is safe, False otherwise
+    """
+    try:
+        ip_str = socket.gethostbyname(hostname)
+        ip = ipaddress.ip_address(ip_str)
+
+        for blocked_range in BLOCKED_IP_RANGES:
+            if ip in blocked_range:
+                return False
+        return True
+    except (socket.gaierror, ValueError):
+        # If we can't resolve, allow it (will fail later)
+        return True
+
+
+def validate_output_path(path_str: str) -> Path:
+    """
+    Validate output file path.
+
+    Args:
+        path_str: Path string to validate
+
+    Returns:
+        Validated Path object
+
+    Raises:
+        ValidationError: If path is invalid
+        SecurityError: If path traversal detected
+    """
+    if not path_str or not isinstance(path_str, str):
+        raise ValidationError("Output path is required")
+
+    path_str = path_str.strip()
+
+    if len(path_str) > 500:
+        raise ValidationError("Path exceeds maximum length")
+
+    # Check for dangerous patterns
+    if '..' in path_str:
+        raise SecurityError("Path traversal detected")
+
+    # Check for control characters
+    if re.search(r'[\x00-\x1f]', path_str):
+        raise SecurityError("Path contains control characters")
+
+    path = Path(path_str).resolve()
+
+    # Block system directories
+    dangerous_prefixes = ['/etc', '/usr', '/bin', '/sbin', '/var', '/root', '/sys', '/proc']
+    for prefix in dangerous_prefixes:
+        if str(path).startswith(prefix):
+            raise SecurityError(f"Cannot write to system directory: {prefix}")
+
+    return path
+
+
+def sanitize_for_html(text: str) -> str:
+    """Escape text for safe HTML display"""
+    if not isinstance(text, str):
+        text = str(text)
+    return (text
+            .replace('&', '&amp;')
+            .replace('<', '&lt;')
+            .replace('>', '&gt;')
+            .replace('"', '&quot;')
+            .replace("'", '&#x27;'))
+
+
+def sanitize_for_json(text: str) -> str:
+    """Escape text for safe JSON embedding"""
+    if not isinstance(text, str):
+        text = str(text)
+    return text.replace('\\', '\\\\').replace('"', '\\"')
 
 
 # ============================================
@@ -66,15 +238,46 @@ class ScanConfig:
     max_redirects: int = 5
     threads: int = 5
     ignore_patterns: List[str] = field(default_factory=list)
+    max_response_size: int = 10 * 1024 * 1024  # 10MB max response
+    respect_robots_txt: bool = True
+    allow_private_ips: bool = False  # SSRF protection
 
     def __post_init__(self):
         # Validate URL
-        if not self.url:
-            raise ValueError("URL is required")
-        if not self.url.startswith(('http://', 'https://')):
-            self.url = 'https://' + self.url
+        self.url = validate_url(self.url)
         # Remove trailing slash for consistency
         self.url = self.url.rstrip('/')
+
+        # Validate numeric fields
+        if not isinstance(self.max_depth, int) or self.max_depth < 1:
+            raise ValidationError("max_depth must be a positive integer")
+        if self.max_depth > 20:
+            raise ValidationError("max_depth cannot exceed 20")
+
+        if not isinstance(self.max_pages, int) or self.max_pages < 1:
+            raise ValidationError("max_pages must be a positive integer")
+        if self.max_pages > 50000:
+            raise ValidationError("max_pages cannot exceed 50000")
+
+        if not isinstance(self.timeout, (int, float)) or self.timeout < 1:
+            raise ValidationError("timeout must be at least 1 second")
+        if self.timeout > 120:
+            raise ValidationError("timeout cannot exceed 120 seconds")
+
+        if not isinstance(self.delay, (int, float)) or self.delay < 0:
+            raise ValidationError("delay must be non-negative")
+
+        if not isinstance(self.max_redirects, int) or self.max_redirects < 0:
+            raise ValidationError("max_redirects must be non-negative")
+        if self.max_redirects > 20:
+            raise ValidationError("max_redirects cannot exceed 20")
+
+        # Validate ignore patterns (compile to check for valid regex)
+        for pattern in self.ignore_patterns:
+            try:
+                re.compile(pattern)
+            except re.error as e:
+                raise ValidationError(f"Invalid ignore pattern '{pattern}': {e}")
 
 
 @dataclass
@@ -89,6 +292,29 @@ class AlertConfig:
     slack_webhook: Optional[str] = None
     webhook_url: Optional[str] = None
     alert_on_new_only: bool = True  # Only alert on newly broken links
+
+    def __post_init__(self):
+        # Validate email format
+        email_pattern = re.compile(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$')
+
+        if self.email_to and not email_pattern.match(self.email_to):
+            raise ValidationError(f"Invalid email_to address: {self.email_to}")
+
+        if self.email_from and not email_pattern.match(self.email_from):
+            raise ValidationError(f"Invalid email_from address: {self.email_from}")
+
+        # Validate webhook URLs
+        if self.slack_webhook:
+            if not self.slack_webhook.startswith('https://hooks.slack.com/'):
+                raise ValidationError("Slack webhook must start with https://hooks.slack.com/")
+
+        if self.webhook_url:
+            if not self.webhook_url.startswith(('http://', 'https://')):
+                raise ValidationError("Webhook URL must start with http:// or https://")
+
+        # Validate SMTP port
+        if not isinstance(self.smtp_port, int) or self.smtp_port < 1 or self.smtp_port > 65535:
+            raise ValidationError("SMTP port must be between 1 and 65535")
 
 
 # ============================================
@@ -230,6 +456,7 @@ class LinkChecker:
         self.config = config
         self.checked_urls: Dict[str, LinkResult] = {}
         self.pages_content: Dict[str, str] = {}
+        self.redirect_chains: Dict[str, List[str]] = {}  # Track redirect chains
         self._setup_ssl_context()
 
     def _setup_ssl_context(self):
@@ -239,8 +466,25 @@ class LinkChecker:
         self.ssl_context.check_hostname = False
         self.ssl_context.verify_mode = ssl.CERT_NONE
 
-    def check_url(self, url: str, is_image: bool = False, head_only: bool = True) -> LinkResult:
-        """Check a single URL"""
+    def _check_ssrf(self, url: str) -> bool:
+        """
+        Check if URL is safe from SSRF perspective.
+
+        Returns:
+            True if safe, False if blocked
+        """
+        if self.config.allow_private_ips:
+            return True
+
+        try:
+            parsed = urllib.parse.urlparse(url)
+            hostname = parsed.netloc.split(':')[0]
+            return is_safe_ip(hostname)
+        except Exception:
+            return True  # Allow if we can't parse
+
+    def check_url(self, url: str, is_image: bool = False, head_only: bool = True, redirect_count: int = 0) -> LinkResult:
+        """Check a single URL with SSRF protection and redirect loop detection"""
         if url in self.checked_urls:
             return self.checked_urls[url]
 
@@ -252,6 +496,22 @@ class LinkChecker:
             response_time=0,
             is_image=is_image
         )
+
+        # SSRF protection
+        if not self._check_ssrf(url):
+            result.status_code = 0
+            result.status_text = "Blocked"
+            result.error = "URL resolves to private IP (SSRF protection)"
+            self.checked_urls[url] = result
+            return result
+
+        # Redirect loop protection
+        if redirect_count > self.config.max_redirects:
+            result.status_code = 0
+            result.status_text = "Too Many Redirects"
+            result.error = f"Exceeded max redirects ({self.config.max_redirects})"
+            self.checked_urls[url] = result
+            return result
 
         try:
             # Build request
@@ -282,17 +542,30 @@ class LinkChecker:
                 result.status_code = 301  # Mark as redirect
                 result.status_text = "Redirect"
 
+                # Track redirect chain
+                if url not in self.redirect_chains:
+                    self.redirect_chains[url] = []
+                self.redirect_chains[url].append(response.geturl())
+
             # If we need content (for crawling), get it
             if not head_only:
                 content_type = response.headers.get('Content-Type', '')
                 if 'text/html' in content_type:
-                    try:
-                        charset = 'utf-8'
-                        if 'charset=' in content_type:
-                            charset = content_type.split('charset=')[-1].split(';')[0].strip()
-                        self.pages_content[url] = response.read().decode(charset, errors='replace')
-                    except Exception:
-                        self.pages_content[url] = response.read().decode('utf-8', errors='replace')
+                    # Check content length
+                    content_length = response.headers.get('Content-Length')
+                    if content_length and int(content_length) > self.config.max_response_size:
+                        result.error = f"Response too large ({content_length} bytes)"
+                    else:
+                        try:
+                            charset = 'utf-8'
+                            if 'charset=' in content_type:
+                                charset = content_type.split('charset=')[-1].split(';')[0].strip()
+                            # Read with size limit
+                            content = response.read(self.config.max_response_size)
+                            self.pages_content[url] = content.decode(charset, errors='replace')
+                        except Exception:
+                            content = response.read(self.config.max_response_size)
+                            self.pages_content[url] = content.decode('utf-8', errors='replace')
 
         except urllib.error.HTTPError as e:
             result.status_code = e.code
